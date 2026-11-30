@@ -1,5 +1,7 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using System;
+using System.Data;
+using System.Data.Common;
 using System.Collections.Generic;
 using System.Text;
 
@@ -11,6 +13,7 @@ namespace ImageOrganizer.Model
         public FileActionDbContext(DbContextOptions<FileActionDbContext> options) : base(options)
         {
             Database.EnsureCreated();
+            EnsureBatchIdColumn();
         }
         #endregion
         #region Public properties
@@ -24,6 +27,43 @@ namespace ImageOrganizer.Model
         }
         #endregion
         #region Private method
+        // No EF migrations: databases created before BatchId existed get the column added in place, keeping their data
+        private void EnsureBatchIdColumn()
+        {
+            DbConnection connection = Database.GetDbConnection();
+            bool wasOpen = connection.State == ConnectionState.Open;
+            if (!wasOpen)
+                connection.Open();
+            try
+            {
+                bool exists = false;
+                using (DbCommand command = connection.CreateCommand())
+                {
+                    command.CommandText = "PRAGMA table_info(FileAction)";
+                    using (DbDataReader reader = command.ExecuteReader())
+                    {
+                        while (reader.Read())
+                        {
+                            if (string.Equals(reader.GetString(1), "BatchId", StringComparison.OrdinalIgnoreCase))
+                                exists = true;
+                        }
+                    }
+                }
+                if (!exists)
+                {
+                    using (DbCommand command = connection.CreateCommand())
+                    {
+                        command.CommandText = "ALTER TABLE FileAction ADD COLUMN BatchId TEXT NULL";
+                        command.ExecuteNonQuery();
+                    }
+                }
+            }
+            finally
+            {
+                if (!wasOpen)
+                    connection.Close();
+            }
+        }
         private List<FileAction> GetActions()
         {
             return new List<FileAction>

@@ -1,4 +1,4 @@
-# ImageOrganizer
+﻿# ImageOrganizer
 
 Aplicación de escritorio para Windows (WPF, .NET Core 3.1) que sirve para clasificar fotos rápidamente: muestra las imágenes de una carpeta una a una y permite enviar cada una a una subcarpeta con un solo clic.
 
@@ -10,6 +10,7 @@ Aplicación de escritorio para Windows (WPF, .NET Core 3.1) que sirve para clasi
 - **Deshacer** la última acción (mover, rotar o saltar).
 - **Eliminar** la imagen actual o **abrirla** con el visor predeterminado de Windows.
 - **Aviso de duplicados**: si una imagen tiene el mismo hash SHA-256 que la anterior, se muestra una notificación.
+- **Fotos parecidas**: si la foto actual va seguida de otras muy parecidas (misma foto, misma pose), aparecen todas como miniaturas debajo de la imagen, marcadas por defecto. Al pulsar una subcarpeta se mueven todas las marcadas a la vez, y *Undo* las devuelve todas. El resto de botones actúan sobre la foto que se ve en grande (clic en una miniatura para cambiarla). Se consideran parecidas si se ven casi iguales o si se hicieron con pocos segundos de diferencia (ráfaga). Se activa o desactiva con el interruptor *Group similar photos* (On/Off) de la barra superior; desactivada, se va foto a foto. La sensibilidad y el estado inicial (`Enabled`) se ajustan en la sección `SimilarPhotos` de `appsettings.json`.
 - **Orientación EXIF**: las fotos se muestran con la orientación correcta según sus metadatos.
 - **Sobrescribir**: el interruptor *Overwrite* decide si se reemplaza un archivo que ya exista en la carpeta de destino.
 - Recuerda las carpetas añadidas y vuelve a abrir la última al iniciar.

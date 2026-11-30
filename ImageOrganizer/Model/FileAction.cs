@@ -22,6 +22,8 @@ namespace ImageOrganizer.Model
         public string source { get; set; }
         public string destination { get; set; }
         public DateTime timestamp { get; set; }
+        // Groups rows created by a single user action (e.g. moving several similar photos at once) so Undo reverts them together
+        public string BatchId { get; set; }
 
         public FileAction()
         {
