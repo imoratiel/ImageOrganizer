@@ -18,6 +18,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Media.Imaging;
 
 namespace ImageOrganizer
@@ -41,6 +43,15 @@ namespace ImageOrganizer
         private readonly ObservableCollection<SimilarPhotoItem> groupItems = new ObservableCollection<SimilarPhotoItem>();
         private CancellationTokenSource groupCancellation;
         private bool suppressGroupSelection = false;
+        // Group view: mosaic of the whole group, or one photo of it shown large (imgMain)
+        private bool groupPhotoEnlarged = false;
+        private bool groupTruncated = false;
+
+        // Loading state (photo load/rotate and similar photos search run in the background)
+        private int imageLoadVersion = 0;
+        private bool isLoadingImage = false;
+        private bool isSearchingGroup = false;
+        private UniformGrid mosaicPanel;
         private bool IsGroupActive => GroupPanel.Visibility == Visibility.Visible && groupItems.Count > 1;
 
         public IConfiguration Configuration { get; private set; }
@@ -99,22 +110,29 @@ namespace ImageOrganizer
                 AddFolderToCombobox(fbd.SelectedPath);
             }
         }
-        private void ButtonRotate_Click(object sender, RoutedEventArgs e)
+        private async void ButtonRotate_Click(object sender, RoutedEventArgs e)
         {
-            if (CurrentFile != null)
+            if (CurrentFile == null)
+                return;
+
+            string file = CurrentFile;
+            System.Windows.Controls.Button obj = sender as System.Windows.Controls.Button;
+            RotateFlip direction = obj.Name == "btnRotateLeft" ? RotateFlip.left : RotateFlip.right;
+
+            // Re-encoding a full-size photo takes a while: do it in the background with the loading overlay
+            SetImageLoading(true, string.Format("Rotating {0}…", Path.GetFileName(file)));
+            try
             {
-                System.Windows.Controls.Button obj = sender as System.Windows.Controls.Button;
-                if (obj.Name == "btnRotateLeft")
-                {
-                    RotateImage(CurrentFile, RotateFlip.left);
-                }
-                else
-                {
-                    RotateImage(CurrentFile, RotateFlip.right);
-                }
-                LoadImage(CurrentFile, false);
-                RefreshGroupThumbnail(CurrentFile);
+                await Task.Run(() => RotateImageFile(file, direction));
             }
+            catch (Exception ex)
+            {
+                SetImageLoading(false);
+                ShowErrorMessage(String.Format("Error rotating file {0}: {1}", file, ex.Message));
+                return;
+            }
+            await LoadImageAsync(file, false);
+            RefreshGroupThumbnail(file);
         }
         private void ButtonOpen_Click(object sender, RoutedEventArgs e)
         {
@@ -207,7 +225,7 @@ namespace ImageOrganizer
                             }
                             if (moves.Count > 1)
                             {
-                                ShowInfoMessage(string.Format("{0} files moved back", moves.Count));
+                                ShowMoveMessage(string.Format("{0} files moved back", moves.Count));
                             }
                             break;
                         case ActionType.Delete:
@@ -257,14 +275,37 @@ namespace ImageOrganizer
         {
             if (suppressGroupSelection)
                 return;
-            if (ListSimilar.SelectedItem is SimilarPhotoItem item && !string.Equals(item.Path, CurrentFile, StringComparison.OrdinalIgnoreCase))
+            // Highlighted tile = photo that Skip/Delete/Rotate/Open act on
+            if (ListSimilar.SelectedItem is SimilarPhotoItem item)
             {
-                if (LoadImage(item.Path, false))
-                {
-                    CurrentFile = item.Path;
-                    lblBottomLeft.Content = item.FileName;
-                }
+                CurrentFile = item.Path;
+                lblBottomLeft.Content = item.FileName;
             }
+        }
+        private void MosaicTile_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if ((sender as FrameworkElement)?.DataContext is SimilarPhotoItem item)
+            {
+                EnlargeGroupPhoto(item);
+                // Otherwise it bubbles to ImageArea, which would go straight back to the mosaic
+                e.Handled = true;
+            }
+        }
+        private void ImageArea_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (IsGroupActive && groupPhotoEnlarged)
+            {
+                ShowMosaic();
+            }
+        }
+        private void ImageArea_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            UpdateMosaicColumns();
+        }
+        private void MosaicPanel_Loaded(object sender, RoutedEventArgs e)
+        {
+            mosaicPanel = sender as UniformGrid;
+            UpdateMosaicColumns();
         }
         private void ToggleGroupSimilar_Changed(object sender, RoutedEventArgs e)
         {
@@ -282,9 +323,13 @@ namespace ImageOrganizer
             }
             else
             {
-                // Back to one photo at a time; keep the photo currently shown
+                // Back to one photo at a time; keep the highlighted photo
                 groupCancellation?.Cancel();
                 ClearGroup();
+                if (CurrentFile != null)
+                {
+                    _ = LoadImageAsync(CurrentFile, false);
+                }
             }
         }
         private void ButtonGroupSelectAll_Click(object sender, RoutedEventArgs e)
@@ -376,7 +421,8 @@ namespace ImageOrganizer
                 ShowErrorMessage(ex.Message);
             }
         }
-        private void LoadNextImage(string folder)
+        // async void: callers don't wait for the photo to finish loading (the UI shows a loading state meanwhile)
+        private async void LoadNextImage(string folder)
         {
             try
             {
@@ -409,18 +455,18 @@ namespace ImageOrganizer
                 lblBottomRight.Content = String.Format("{0} of {1} {2}%", processedFiles + 1, numberOfFiles, Math.Floor((double)(processedFiles + 1) * 100 / numberOfFiles));
 
                 string image = ImagesInDirectory.First();
-                if (LoadImage(image))
-                {
-                    CurrentFile = image;
-                    lblBottomLeft.Content = string.Format("{0}", System.IO.Path.GetFileName(image));
-                }
-                else
+                CurrentFile = image;
+                lblBottomLeft.Content = string.Format("{0}", System.IO.Path.GetFileName(image));
+
+                // In parallel with loading the photo
+                StartGroupDetection(ImagesInDirectory);
+
+                bool? loaded = await LoadImageAsync(image);
+                if (loaded == false && CurrentFile == image)
                 {
                     CurrentFile = null;
                     lblBottomLeft.Content = string.Format("Not Loaded {0}", System.IO.Path.GetFileName(image));
                 }
-
-                StartGroupDetection(ImagesInDirectory);
             }
             catch (Exception ex)
             {
@@ -429,52 +475,94 @@ namespace ImageOrganizer
         }
 
         /// <summary>
-        /// Returns true if image is loaded
+        /// Loads a photo into imgMain without blocking the UI (copy, hash and decode run in the background).
+        /// Returns true if shown, false if it failed, null if a newer load replaced this one before it finished.
         /// </summary>
-        /// <param name="imgPath"></param>
-        /// <returns></returns>
-        private bool LoadImage(string imgPath, bool checkDuplicated = true)
+        private async Task<bool?> LoadImageAsync(string imgPath, bool checkDuplicated = true)
         {
+            int version = ++imageLoadVersion;
+            SetImageLoading(true, string.Format("Loading {0}…", Path.GetFileName(imgPath)));
             try
             {
-                imgMain.Source = null;
+                DecodedImage decoded = await Task.Run(() => DecodeImage(imgPath));
+                if (version != imageLoadVersion)
+                    return null;
 
                 if (checkDuplicated)
                 {
-                    CheckDuplicatedFile(imgPath);
-                }
-
-                string tempfileName = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + Path.GetExtension(imgPath));
-                File.Copy(imgPath, tempfileName, true);
-
-                if (checkDuplicated)
-                {
-                    LastFileHash = (new FileHash()).GetHashSha256(tempfileName);
+                    CheckDuplicatedFile(imgPath, decoded.Hash);
+                    LastFileHash = decoded.Hash;
                     LastFilePath = imgPath;
                 }
-
-                Rotation rotation = ImageUtil.GetRotateFromExif(tempfileName);
-
-                BitmapImage bitmap = new BitmapImage();
-                bitmap.BeginInit();
-                bitmap.UriSource = new Uri(tempfileName);
-                bitmap.CacheOption = BitmapCacheOption.None;
-                bitmap.UriCachePolicy = new RequestCachePolicy(RequestCacheLevel.BypassCache);
-                bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                bitmap.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
-
-                bitmap.Rotation = rotation;
-
-                bitmap.EndInit();
-
-                imgMain.Source = bitmap;
-
+                imgMain.Source = decoded.Bitmap;
                 return true;
             }
             catch (Exception ex)
             {
+                if (version != imageLoadVersion)
+                    return null;
+                imgMain.Source = null;
                 ShowErrorMessage(String.Format("Error openning file {0}: {1}", imgPath, ex.Message));
                 return false;
+            }
+            finally
+            {
+                if (version == imageLoadVersion)
+                    SetImageLoading(false);
+            }
+        }
+
+        private class DecodedImage
+        {
+            public BitmapSource Bitmap;
+            public string Hash;
+        }
+
+        // Runs on a background thread: no UI access here
+        private static DecodedImage DecodeImage(string imgPath)
+        {
+            // Decode from a temp copy so the original isn't locked and can be moved/rotated
+            string tempfileName = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName() + Path.GetExtension(imgPath));
+            File.Copy(imgPath, tempfileName, true);
+
+            string hash = (new FileHash()).GetHashSha256(tempfileName);
+            Rotation rotation = ImageUtil.GetRotateFromExif(tempfileName);
+
+            BitmapImage bitmap = new BitmapImage();
+            bitmap.BeginInit();
+            bitmap.UriSource = new Uri(tempfileName);
+            bitmap.UriCachePolicy = new RequestCachePolicy(RequestCacheLevel.BypassCache);
+            bitmap.CacheOption = BitmapCacheOption.OnLoad;
+            bitmap.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
+            bitmap.Rotation = rotation;
+            bitmap.EndInit();
+            bitmap.Freeze(); // required to hand it to the UI thread
+
+            return new DecodedImage { Bitmap = bitmap, Hash = hash };
+        }
+
+        /// <summary>
+        /// Busy state while a photo loads: clicks on the action buttons are blocked at once (no flicker), and the
+        /// spinner overlay + greyed-out buttons only appear if it takes longer than a moment.
+        /// </summary>
+        private async void SetImageLoading(bool loading, string text = null)
+        {
+            isLoadingImage = loading;
+            ActionsPanel.IsHitTestVisible = !loading;
+            if (!loading)
+            {
+                LoadingOverlay.Visibility = Visibility.Collapsed;
+                ActionsPanel.IsEnabled = true;
+                return;
+            }
+
+            lblLoading.Text = text;
+            int version = imageLoadVersion;
+            await Task.Delay(200);
+            if (isLoadingImage && version == imageLoadVersion)
+            {
+                LoadingOverlay.Visibility = Visibility.Visible;
+                ActionsPanel.IsEnabled = false;
             }
         }
 
@@ -482,9 +570,7 @@ namespace ImageOrganizer
         {
             try
             {
-                Bitmap bitmap = (Bitmap)Bitmap.FromFile(path);
-                bitmap.RotateFlip(rotation == RotateFlip.left ? RotateFlipType.Rotate90FlipXY : RotateFlipType.Rotate270FlipXY);
-                SaveImage(bitmap, path);
+                RotateImageFile(path, rotation);
                 return true;
             }
             catch (Exception ex)
@@ -492,6 +578,13 @@ namespace ImageOrganizer
                 ShowErrorMessage(String.Format("Error rotating file {0}: {1}", path, ex.Message));
                 return false;
             }
+        }
+        // No UI access: also called from a background thread
+        private void RotateImageFile(string path, RotateFlip rotation)
+        {
+            Bitmap bitmap = (Bitmap)Bitmap.FromFile(path);
+            bitmap.RotateFlip(rotation == RotateFlip.left ? RotateFlipType.Rotate90FlipXY : RotateFlipType.Rotate270FlipXY);
+            SaveImage(bitmap, path);
         }
         private void SaveImage(Bitmap bitmap, string filename)
         {
@@ -589,7 +682,7 @@ namespace ImageOrganizer
             }
             else if (moved > 1)
             {
-                ShowInfoMessage(string.Format("{0} photos moved to {1}", moved, selectedFolder), null, 3);
+                ShowMoveMessage(string.Format("{0} photos moved to {1}", moved, selectedFolder));
             }
         }
 
@@ -609,10 +702,17 @@ namespace ImageOrganizer
             List<string> window = pending.Take(similarPhotoDetector.Options.MaxGroupSize + 1).ToList();
             similarPhotoDetector.Trim(window);
 
+            SetGroupSearching(true, cancellation);
+            Progress<int> progress = new Progress<int>(analyzed =>
+            {
+                if (groupCancellation == cancellation)
+                    lblGroupSearch.Text = string.Format("Looking for similar photos… {0} analyzed", analyzed);
+            });
+
             try
             {
-                List<PhotoInfo> group = await Task.Run(() => similarPhotoDetector.FindGroup(window, cancellation.Token), cancellation.Token);
-                if (cancellation.IsCancellationRequested || groupCancellation != cancellation || group.Count < 2)
+                SimilarGroup group = await Task.Run(() => similarPhotoDetector.FindGroup(window, cancellation.Token, progress), cancellation.Token);
+                if (cancellation.IsCancellationRequested || groupCancellation != cancellation || group.Photos.Count < 2)
                     return;
                 ShowGroup(group);
             }
@@ -623,9 +723,39 @@ namespace ImageOrganizer
             {
                 logger.Error(ex, "Error detecting similar photos");
             }
+            finally
+            {
+                if (groupCancellation == cancellation)
+                    SetGroupSearching(false, cancellation);
+            }
         }
-        private void ShowGroup(List<PhotoInfo> group)
+        /// <summary>
+        /// While searching, moving is blocked (it would move just one photo of a group still being found); the
+        /// progress bar only appears if the search takes more than a moment.
+        /// </summary>
+        private async void SetGroupSearching(bool searching, CancellationTokenSource cancellation)
         {
+            isSearchingGroup = searching;
+            SubFoldersButtonPanel.IsHitTestVisible = !searching;
+            if (!searching)
+            {
+                GroupSearchPanel.Visibility = Visibility.Collapsed;
+                SubFoldersButtonPanel.IsEnabled = true;
+                return;
+            }
+
+            lblGroupSearch.Text = "Looking for similar photos…";
+            await Task.Delay(300);
+            if (isSearchingGroup && groupCancellation == cancellation)
+            {
+                GroupSearchPanel.Visibility = Visibility.Visible;
+                SubFoldersButtonPanel.IsEnabled = false;
+            }
+        }
+        private void ShowGroup(SimilarGroup similarGroup)
+        {
+            List<PhotoInfo> group = similarGroup.Photos;
+            groupTruncated = similarGroup.Truncated;
             suppressGroupSelection = true;
             try
             {
@@ -643,14 +773,82 @@ namespace ImageOrganizer
                     groupItems.Add(item);
                 }
                 ListSimilar.SelectedItem = groupItems.FirstOrDefault(i => string.Equals(i.Path, CurrentFile, StringComparison.OrdinalIgnoreCase));
-                ListSimilar.ScrollIntoView(ListSimilar.SelectedItem ?? groupItems[0]);
                 GroupPanel.Visibility = Visibility.Visible;
                 UpdateGroupLabel();
+                ShowMosaic();
             }
             finally
             {
                 suppressGroupSelection = false;
             }
+        }
+        private void ShowMosaic()
+        {
+            groupPhotoEnlarged = false;
+            imgMain.Visibility = Visibility.Collapsed;
+            ListSimilar.Visibility = Visibility.Visible;
+            UpdateMosaicColumns();
+        }
+        private async void EnlargeGroupPhoto(SimilarPhotoItem item)
+        {
+            suppressGroupSelection = true;
+            ListSimilar.SelectedItem = item;
+            suppressGroupSelection = false;
+
+            CurrentFile = item.Path;
+            lblBottomLeft.Content = item.FileName;
+            groupPhotoEnlarged = true;
+            // Show the mosaic thumbnail right away while the full-size photo loads
+            imgMain.Source = item.Thumbnail;
+            ListSimilar.Visibility = Visibility.Collapsed;
+            imgMain.Visibility = Visibility.Visible;
+
+            bool? loaded = await LoadImageAsync(item.Path, false);
+            if (loaded == false && groupPhotoEnlarged)
+            {
+                ShowMosaic();
+            }
+        }
+        /// <summary>Picks the number of mosaic columns that makes the photos as large as possible in the available area.</summary>
+        private void UpdateMosaicColumns()
+        {
+            if (mosaicPanel == null || groupItems.Count == 0)
+                return;
+
+            double width = ImageArea.ActualWidth - 20;   // ListBox margin + borders
+            double height = ImageArea.ActualHeight - 10;
+            if (width <= 0 || height <= 0)
+                return;
+
+            // Typical photo aspect ratio in the group (portrait < 1 < landscape)
+            double aspect = groupItems
+                .Select(i => i.Thumbnail as BitmapSource)
+                .Where(b => b != null && b.PixelHeight > 0)
+                .Select(b => (double)b.PixelWidth / b.PixelHeight)
+                .DefaultIfEmpty(4.0 / 3.0)
+                .Average();
+
+            const double tileExtra = 26; // padding + file name row
+            int count = groupItems.Count;
+            int bestColumns = 1;
+            double bestArea = 0;
+            for (int columns = 1; columns <= count; columns++)
+            {
+                int rows = (int)Math.Ceiling((double)count / columns);
+                double tileWidth = width / columns - 6;
+                double tileHeight = height / rows - tileExtra;
+                if (tileWidth <= 0 || tileHeight <= 0)
+                    continue;
+                double photoWidth = Math.Min(tileWidth, tileHeight * aspect);
+                double area = photoWidth * (photoWidth / aspect);
+                if (area > bestArea)
+                {
+                    bestArea = area;
+                    bestColumns = columns;
+                }
+            }
+            mosaicPanel.Columns = bestColumns;
+            mosaicPanel.Rows = (int)Math.Ceiling((double)count / bestColumns);
         }
         private void ClearGroup()
         {
@@ -661,6 +859,12 @@ namespace ImageOrganizer
                     item.PropertyChanged -= GroupItem_PropertyChanged;
                 groupItems.Clear();
                 GroupPanel.Visibility = Visibility.Collapsed;
+                ListSimilar.Visibility = Visibility.Collapsed;
+                imgMain.Visibility = Visibility.Visible;
+                groupPhotoEnlarged = false;
+                groupTruncated = false;
+                // A cancelled search doesn't reset its own state (its finally sees a newer search or none)
+                SetGroupSearching(false, null);
             }
             finally
             {
@@ -674,7 +878,15 @@ namespace ImageOrganizer
         }
         private void UpdateGroupLabel()
         {
-            lblGroup.Text = string.Format("Similar photos: {0} ({1} selected)", groupItems.Count, groupItems.Count(i => i.IsChecked));
+            if (groupTruncated)
+            {
+                // Long bursts: the group hit MaxGroupSize and more similar photos follow
+                lblGroup.Text = string.Format("Similar photos: {0}+ ({1} selected) — more similar photos follow after these", groupItems.Count, groupItems.Count(i => i.IsChecked));
+            }
+            else
+            {
+                lblGroup.Text = string.Format("Similar photos: {0} ({1} selected)", groupItems.Count, groupItems.Count(i => i.IsChecked));
+            }
         }
         private async void RefreshGroupThumbnail(string path)
         {
@@ -697,9 +909,8 @@ namespace ImageOrganizer
         {
             fileActionRepository.AddAction(ActionType.Skip, CurrentFile, null);
         }
-        private void CheckDuplicatedFile(string file)
+        private void CheckDuplicatedFile(string file, string hash)
         {
-            string hash = (new FileHash()).GetHashSha256(file);
             // Reloading the same photo (e.g. after toggling grouping) is not a duplicate
             bool samePhoto = string.Equals(file, LastFilePath, StringComparison.OrdinalIgnoreCase);
             if(LastFileHash != null && hash == LastFileHash && !samePhoto)
@@ -735,6 +946,11 @@ namespace ImageOrganizer
         private void ShowInfoMessage(string message, Action method = null, int seconds = 5)
         {
             ShowMessage("Info", message, System.Windows.Media.Colors.ForestGreen, System.Windows.Media.Colors.White, seconds, method);
+        }
+        // Blue, so group moves aren't confused with the green info/duplicate messages
+        private void ShowMoveMessage(string message, int seconds = 3)
+        {
+            ShowMessage("Moved", message, System.Windows.Media.Colors.RoyalBlue, System.Windows.Media.Colors.White, seconds, null);
         }
         private void ShowMessage(string title, string message, System.Windows.Media.Color foreground, System.Windows.Media.Color background, int seconds, Action method)
         {

@@ -95,54 +95,98 @@
                           Checked="ToggleGroupSimilar_Changed" Unchecked="ToggleGroupSimilar_Changed" />
         </StackPanel>
 
-        <Image Grid.Row="1" Grid.Column="0" Name="imgMain" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Uniform" />
-        <!--="pack://application:,,,/Images\init.jpg" -->
+        <!-- Photo area: the single photo (imgMain) or, when there is a group of similar photos, a mosaic of the group.
+             Clicking a mosaic tile shows that photo large; clicking the large photo goes back to the mosaic. -->
+        <Grid x:Name="ImageArea" Grid.Row="1" Grid.Column="0" Background="Transparent"
+              MouseLeftButtonUp="ImageArea_MouseLeftButtonUp" SizeChanged="ImageArea_SizeChanged">
+            <Image Name="imgMain" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Uniform" />
+            <!--="pack://application:,,,/Images\init.jpg" -->
 
-        <!-- Similar photos group: shown only when the current photo starts a run of similar consecutive photos -->
-        <Border x:Name="GroupPanel" Grid.Row="2" Grid.Column="0" Visibility="Collapsed" Margin="0,5,10,0" Padding="0,5,0,0" BorderBrush="#FFB0B0B0" BorderThickness="0,1,0,0">
-            <DockPanel>
-                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal">
-                    <TextBlock x:Name="lblGroup" VerticalAlignment="Center" FontWeight="Bold" Text="Similar photos" />
-                    <Button x:Name="btnGroupSelectAll" Margin="10,0,0,0" Padding="8,1" Click="ButtonGroupSelectAll_Click">Select all</Button>
-                    <Button x:Name="btnGroupSelectNone" Margin="5,0,0,0" Padding="8,1" Click="ButtonGroupSelectNone_Click">Select none</Button>
-                    <TextBlock Margin="10,0,0,0" VerticalAlignment="Center" Foreground="Gray" Text="Moving to a folder moves every selected photo. Other buttons act on the photo shown." />
+            <ListBox x:Name="ListSimilar" Visibility="Collapsed" SelectionMode="Single" Margin="0,0,10,0"
+                     SelectionChanged="ListSimilar_SelectionChanged"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Disabled">
+                <ListBox.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <UniformGrid Loaded="MosaicPanel_Loaded" />
+                    </ItemsPanelTemplate>
+                </ListBox.ItemsPanel>
+                <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem">
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                        <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                        <Setter Property="Padding" Value="3" />
+                    </Style>
+                </ListBox.ItemContainerStyle>
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <Image Source="{Binding Thumbnail}" Stretch="Uniform" Cursor="Hand" MouseLeftButtonUp="MosaicTile_MouseLeftButtonUp">
+                                <Image.Style>
+                                    <Style TargetType="Image">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsChecked}" Value="False">
+                                                <Setter Property="Opacity" Value="0.4" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Image.Style>
+                            </Image>
+                            <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="4" Background="White">
+                                <CheckBox.LayoutTransform>
+                                    <ScaleTransform ScaleX="1.5" ScaleY="1.5" />
+                                </CheckBox.LayoutTransform>
+                            </CheckBox>
+                            <TextBlock Grid.Row="1" Text="{Binding FileName}" TextTrimming="CharacterEllipsis" HorizontalAlignment="Center" />
+                        </Grid>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+
+            <!-- Shown while a photo is loading/rotating (only if it takes more than a moment) -->
+            <Grid x:Name="LoadingOverlay" Visibility="Collapsed" Background="#99FFFFFF">
+                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <Ellipse Width="56" Height="56" Stroke="RoyalBlue" StrokeThickness="6" StrokeDashArray="14 7"
+                             StrokeDashCap="Round" RenderTransformOrigin="0.5,0.5">
+                        <Ellipse.RenderTransform>
+                            <RotateTransform />
+                        </Ellipse.RenderTransform>
+                        <Ellipse.Triggers>
+                            <EventTrigger RoutedEvent="Loaded">
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)"
+                                                         From="0" To="360" Duration="0:0:1" RepeatBehavior="Forever" />
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </EventTrigger>
+                        </Ellipse.Triggers>
+                    </Ellipse>
+                    <TextBlock x:Name="lblLoading" Margin="0,12,0,0" HorizontalAlignment="Center" FontSize="16" Foreground="#FF333333" Text="Loading…" />
                 </StackPanel>
-                <ListBox x:Name="ListSimilar" Height="160" Margin="0,5,0,0" SelectionMode="Single"
-                         SelectionChanged="ListSimilar_SelectionChanged"
-                         ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Disabled">
-                    <ListBox.ItemsPanel>
-                        <ItemsPanelTemplate>
-                            <VirtualizingStackPanel Orientation="Horizontal" />
-                        </ItemsPanelTemplate>
-                    </ListBox.ItemsPanel>
-                    <ListBox.ItemTemplate>
-                        <DataTemplate>
-                            <Grid Width="150" Height="135">
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="*" />
-                                    <RowDefinition Height="Auto" />
-                                </Grid.RowDefinitions>
-                                <Image Source="{Binding Thumbnail}" Stretch="Uniform">
-                                    <Image.Style>
-                                        <Style TargetType="Image">
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding IsChecked}" Value="False">
-                                                    <Setter Property="Opacity" Value="0.4" />
-                                                </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </Image.Style>
-                                </Image>
-                                <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="3" Background="White" />
-                                <TextBlock Grid.Row="1" Text="{Binding FileName}" TextTrimming="CharacterEllipsis" HorizontalAlignment="Center" />
-                            </Grid>
-                        </DataTemplate>
-                    </ListBox.ItemTemplate>
-                </ListBox>
-            </DockPanel>
+            </Grid>
+        </Grid>
+
+        <!-- Shown while looking for similar photos (only if it takes more than a moment) -->
+        <StackPanel x:Name="GroupSearchPanel" Grid.Row="2" Grid.Column="0" Orientation="Horizontal" Visibility="Collapsed" Margin="0,5,10,0">
+            <ProgressBar IsIndeterminate="True" Width="160" Height="10" VerticalAlignment="Center" />
+            <TextBlock x:Name="lblGroupSearch" Margin="10,0,0,0" VerticalAlignment="Center" Foreground="Gray" Text="Looking for similar photos…" />
+        </StackPanel>
+
+        <!-- Similar photos group bar: shown only when the current photo starts a run of similar consecutive photos -->
+        <Border x:Name="GroupPanel" Grid.Row="2" Grid.Column="0" Visibility="Collapsed" Margin="0,5,10,0" Padding="0,5,0,0" BorderBrush="#FFB0B0B0" BorderThickness="0,1,0,0">
+            <StackPanel Orientation="Horizontal">
+                <TextBlock x:Name="lblGroup" VerticalAlignment="Center" FontWeight="Bold" Text="Similar photos" />
+                <Button x:Name="btnGroupSelectAll" Margin="10,0,0,0" Padding="8,1" Click="ButtonGroupSelectAll_Click">Select all</Button>
+                <Button x:Name="btnGroupSelectNone" Margin="5,0,0,0" Padding="8,1" Click="ButtonGroupSelectNone_Click">Select none</Button>
+                <TextBlock Margin="10,0,0,0" VerticalAlignment="Center" Foreground="Gray" Text="Click a photo to enlarge it, click it again to go back. Moving to a folder moves every selected photo; other buttons act on the highlighted photo." />
+            </StackPanel>
         </Border>
 
-        <StackPanel Width="110"  Grid.Row="1" Grid.RowSpan="2" Grid.Column="1">
+        <StackPanel x:Name="ActionsPanel" Width="110"  Grid.Row="1" Grid.RowSpan="2" Grid.Column="1">
             
             <Button x:Name="btnOpen" Margin="0,0,0,0" Height="30" Click="ButtonOpen_Click">Open</Button>
 

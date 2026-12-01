@@ -1,4 +1,4 @@
-using Microsoft.Extensions.Configuration;
+﻿using Microsoft.Extensions.Configuration;
 using NLog;
 using System;
 using System.Collections.Concurrent;
@@ -17,13 +17,20 @@ namespace ImageOrganizer.Classes
         public bool Enabled { get; set; } = true;
         // Min visual similarity (correlation -1..1 of brightness-normalized 16x16 grey images) with the previous photo
         public double MinSimilarity { get; set; } = 0.80;
+        // Same, but only for the central 50% of the photo, where the subject usually is. Needed because with big uniform
+        // backgrounds (sky/sea/sand) the whole-photo similarity stays high even when the pose or the people change
+        public double MinCenterSimilarity { get; set; } = 0.45;
         // Min similarity with the first photo of the group (stops slow drift into a different scene)
         public double MinSimilarityToFirst { get; set; } = 0.50;
         // Photos taken at most this many seconds apart (EXIF) are a burst: grouped even if they look less alike. 0 disables
-        public double BurstSeconds { get; set; } = 5;
-        // If both photos have an EXIF capture date, they must be at most this far apart. 0 disables the check
-        public double MaxSecondsBetweenShots { get; set; } = 300;
-        public int MaxGroupSize { get; set; } = 40;
+        public double BurstSeconds { get; set; } = 3;
+        // ...as long as they look at least this alike (whole photo), so a sudden change of scene isn't a burst
+        public double MinBurstSimilarity { get; set; } = 0.15;
+        // If both photos have an EXIF capture date, they must be at most this far apart (same pose shots are seconds apart;
+        // 14-18 s gaps were already different shots on the same background). 0 disables the check
+        public double MaxSecondsBetweenShots { get; set; } = 10;
+        // Phone bursts can have 80+ frames; beyond this the group is cut and the UI says more follow
+        public int MaxGroupSize { get; set; } = 100;
 
         public static SimilarityOptions FromConfiguration(IConfiguration configuration)
         {
@@ -34,8 +41,10 @@ namespace ImageOrganizer.Classes
             IConfigurationSection section = configuration.GetSection("SimilarPhotos");
             if (bool.TryParse(section["Enabled"], out bool enabled)) options.Enabled = enabled;
             if (TryParseDouble(section["MinSimilarity"], out double minSimilarity)) options.MinSimilarity = minSimilarity;
+            if (TryParseDouble(section["MinCenterSimilarity"], out double center)) options.MinCenterSimilarity = center;
             if (TryParseDouble(section["MinSimilarityToFirst"], out double toFirst)) options.MinSimilarityToFirst = toFirst;
             if (TryParseDouble(section["BurstSeconds"], out double burst)) options.BurstSeconds = burst;
+            if (TryParseDouble(section["MinBurstSimilarity"], out double burstSimilarity)) options.MinBurstSimilarity = burstSimilarity;
             if (TryParseDouble(section["MaxSecondsBetweenShots"], out double seconds)) options.MaxSecondsBetweenShots = seconds;
             if (int.TryParse(section["MaxGroupSize"], out int maxGroup) && maxGroup >= 2) options.MaxGroupSize = maxGroup;
             return options;
@@ -47,11 +56,21 @@ namespace ImageOrganizer.Classes
         }
     }
 
+    public class SimilarGroup
+    {
+        public List<PhotoInfo> Photos { get; } = new List<PhotoInfo>();
+        public bool Truncated { get; set; }
+    }
+
     public class PhotoInfo
     {
         public string Path { get; set; }
         // 16x16 grey image normalized to mean 0 / std 1, so exposure changes don't matter
         public float[] Signature { get; set; }
+        // Same for the central 50% (half width x half height) of the photo
+        public float[] CenterSignature { get; set; }
+        // As displayed (EXIF rotation applied)
+        public bool IsLandscape { get; set; }
         public DateTime? DateTaken { get; set; }
         public BitmapSource Thumbnail { get; set; }
         public long Length { get; set; }
@@ -60,13 +79,14 @@ namespace ImageOrganizer.Classes
 
     /// <summary>
     /// Groups consecutive photos that look alike (same shot, same pose...): correlation of small brightness-normalized
-    /// grey images, plus EXIF capture time to catch bursts. (A 64-bit dHash was tried first and failed on photos with
+    /// grey images of the whole photo and of its centre (subject), same orientation, plus EXIF capture time to catch bursts. (A 64-bit dHash was tried first and failed on photos with
     /// large flat areas like sky/sea/sand: near-equal neighbouring cells flip bits with tiny exposure or framing changes.)
     /// Thread-safe: meant to be called from a background task.
     /// </summary>
     public class SimilarPhotoDetector
     {
-        private const int ThumbnailWidth = 240;
+        // Large enough to look sharp as a mosaic tile; the similarity signature is computed from it too
+        private const int ThumbnailWidth = 800;
         private static Logger logger = LogManager.GetCurrentClassLogger();
 
         private readonly ConcurrentDictionary<string, PhotoInfo> cache = new ConcurrentDictionary<string, PhotoInfo>(StringComparer.OrdinalIgnoreCase);
@@ -80,42 +100,60 @@ namespace ImageOrganizer.Classes
 
         /// <summary>
         /// Returns the run of similar photos starting at pending[0] (just that photo if the next one is different,
-        /// empty if it can't be read).
+        /// empty if it can't be read). Truncated is set when the run hit MaxGroupSize and the next photo would also
+        /// belong to it (long bursts). progress receives the number of photos analyzed so far.
         /// </summary>
-        public List<PhotoInfo> FindGroup(IList<string> pending, CancellationToken token)
+        public SimilarGroup FindGroup(IList<string> pending, CancellationToken token, IProgress<int> progress = null)
         {
-            List<PhotoInfo> group = new List<PhotoInfo>();
+            SimilarGroup result = new SimilarGroup();
+            List<PhotoInfo> group = result.Photos;
             if (pending == null || pending.Count == 0)
-                return group;
+                return result;
 
             PhotoInfo first = GetInfo(pending[0]);
+            progress?.Report(1);
             if (first == null)
-                return group;
+                return result;
             group.Add(first);
 
             PhotoInfo previous = first;
-            for (int i = 1; i < pending.Count && group.Count < Options.MaxGroupSize; i++)
+            for (int i = 1; i < pending.Count; i++)
             {
                 token.ThrowIfCancellationRequested();
                 PhotoInfo current = GetInfo(pending[i]);
-                if (current == null || !AreSimilar(previous, current))
+                progress?.Report(i + 1);
+                if (current == null || !BelongsToGroup(first, previous, current))
                     break;
-                if (!IsBurst(previous, current) && Similarity(first, current) < Options.MinSimilarityToFirst)
+                if (group.Count >= Options.MaxGroupSize)
+                {
+                    result.Truncated = true;
                     break;
+                }
                 group.Add(current);
                 previous = current;
             }
-            return group;
+            return result;
+        }
+
+        private bool BelongsToGroup(PhotoInfo first, PhotoInfo previous, PhotoInfo current)
+        {
+            if (!AreSimilar(previous, current))
+                return false;
+            return IsBurst(previous, current) || Similarity(first, current) >= Options.MinSimilarityToFirst;
         }
 
         public bool AreSimilar(PhotoInfo a, PhotoInfo b)
         {
+            // A portrait and a landscape photo are never the same shot
+            if (a.IsLandscape != b.IsLandscape)
+                return false;
             if (IsBurst(a, b))
-                return true;
+                return Similarity(a, b) >= Options.MinBurstSimilarity;
             if (Options.MaxSecondsBetweenShots > 0 && a.DateTaken.HasValue && b.DateTaken.HasValue
                 && SecondsBetween(a, b) > Options.MaxSecondsBetweenShots)
                 return false;
-            return Similarity(a, b) >= Options.MinSimilarity;
+            return Similarity(a, b) >= Options.MinSimilarity
+                && CenterSimilarity(a, b) >= Options.MinCenterSimilarity;
         }
 
         private bool IsBurst(PhotoInfo a, PhotoInfo b)
@@ -129,11 +167,20 @@ namespace ImageOrganizer.Classes
             return Math.Abs((a.DateTaken.Value - b.DateTaken.Value).TotalSeconds);
         }
 
-        /// <summary>Pearson correlation of the two signatures: 1 identical, ~0 unrelated, negative opposite.</summary>
+        /// <summary>Pearson correlation of the whole-photo signatures: 1 identical, ~0 unrelated, negative opposite.</summary>
         public static double Similarity(PhotoInfo a, PhotoInfo b)
         {
-            float[] x = a.Signature;
-            float[] y = b.Signature;
+            return Correlation(a.Signature, b.Signature);
+        }
+
+        /// <summary>Same for the central 50% of the photos, where the subject usually is.</summary>
+        public static double CenterSimilarity(PhotoInfo a, PhotoInfo b)
+        {
+            return Correlation(a.CenterSignature, b.CenterSignature);
+        }
+
+        private static double Correlation(float[] x, float[] y)
+        {
             double sum = 0;
             for (int i = 0; i < x.Length; i++)
                 sum += x[i] * y[i];
@@ -219,27 +266,39 @@ namespace ImageOrganizer.Classes
             }
             thumbnail.Freeze();
 
+            byte[] grey = GetGreyPixels(thumbnail, out int width, out int height);
             return new PhotoInfo
             {
                 Path = path,
-                Signature = ComputeSignature(thumbnail),
+                Signature = ComputeSignature(grey, width, 0, 0, width, height),
+                CenterSignature = ComputeSignature(grey, width, width / 4, height / 4, width / 2, height / 2),
+                IsLandscape = width > height,
                 DateTaken = dateTaken,
                 Thumbnail = thumbnail
             };
         }
 
         /// <summary>
-        /// Shrinks the image to 16x16 grey cells (box average) and normalizes them to mean 0 / std 1.
+        /// Grey pixels of the thumbnail, from which the signatures are computed.
         /// </summary>
-        private static float[] ComputeSignature(BitmapSource source)
+        private static byte[] GetGreyPixels(BitmapSource source, out int width, out int height)
         {
-            const int size = 16;
             FormatConvertedBitmap gray = new FormatConvertedBitmap(source, PixelFormats.Gray8, null, 0);
-            int width = gray.PixelWidth;
-            int height = gray.PixelHeight;
+            width = gray.PixelWidth;
+            height = gray.PixelHeight;
             byte[] pixels = new byte[width * height];
             gray.CopyPixels(pixels, width, 0);
+            return pixels;
+        }
 
+        /// <summary>
+        /// Shrinks a region of the grey image to 16x16 cells (box average) and normalizes them to mean 0 / std 1.
+        /// </summary>
+        private static float[] ComputeSignature(byte[] pixels, int stride, int left, int top, int width, int height)
+        {
+            const int size = 16;
+            width = Math.Max(1, width);
+            height = Math.Max(1, height);
             double[] cells = new double[size * size];
             for (int cy = 0; cy < size; cy++)
             {
@@ -253,7 +312,7 @@ namespace ImageOrganizer.Classes
                     int count = 0;
                     for (int y = y0; y < y1; y++)
                     {
-                        int row = y * width;
+                        int row = (top + y) * stride + left;
                         for (int x = x0; x < x1; x++)
                         {
                             sum += pixels[row + x];
