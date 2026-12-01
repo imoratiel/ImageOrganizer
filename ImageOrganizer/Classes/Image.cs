@@ -7,6 +7,25 @@ namespace ImageOrganizer.Classes
     public static class ImageUtil
     {
         private const int exifOrientationID = 0x112;
+
+        // EXIF orientation value (1-8) to the rotation needed to display the image upright (mirroring is ignored)
+        public static Rotation RotationFromExifOrientation(int orientation)
+        {
+            switch (orientation)
+            {
+                case 3:
+                case 4:
+                    return Rotation.Rotate180;
+                case 5:
+                case 6:
+                    return Rotation.Rotate90;
+                case 7:
+                case 8:
+                    return Rotation.Rotate270;
+                default:
+                    return Rotation.Rotate0;
+            }
+        }
         public static Rotation GetRotateFromExif(string fileName)
         {
             System.Drawing.Image img = System.Drawing.Image.FromFile(fileName);

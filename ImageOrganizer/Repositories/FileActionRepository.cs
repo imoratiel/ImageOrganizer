@@ -17,13 +17,13 @@ namespace ImageOrganizer.Repositories
             this.dbContext = dbcontext;
         }
 
-        public void AddAction(ActionType actionType, string source, string destination)
+        public void AddAction(ActionType actionType, string source, string destination, string batchId = null)
         {
-            dbContext.Add(new FileAction(actionType, source, destination));
+            FileAction action = new FileAction(actionType, source, destination) { BatchId = batchId };
+            dbContext.Add(action);
             dbContext.SaveChanges();
-#if DEBUG
-            Print();
-#endif
+            // Only the new row: dumping the whole table here (tens of thousands of rows) froze the UI for seconds per action
+            logger.Debug(string.Format("Added {0} {1} {2} {3} {4}", action.Id, action.actionType, action.source, action.destination, action.BatchId));
         }
 
         public FileAction GetLastItem()
@@ -94,6 +94,24 @@ namespace ImageOrganizer.Repositories
                 .Where(x => x.actionType == ActionType.Skip && IsFileInFolder(x.source, folder))
                 .ToList();
             dbContext.FileAction.RemoveRange(items);
+            dbContext.SaveChanges();
+        }
+
+        // All rows of the same batch as the given action (newest first); just the action itself if it has no batch
+        public List<FileAction> GetBatch(FileAction action)
+        {
+            if (string.IsNullOrEmpty(action.BatchId))
+                return new List<FileAction> { action };
+            return dbContext.FileAction
+                .Where(x => x.BatchId == action.BatchId)
+                .AsEnumerable()
+                .OrderByDescending(x => x.timestamp)
+                .ToList();
+        }
+
+        public void RemoveItem(FileAction action)
+        {
+            dbContext.FileAction.Remove(action);
             dbContext.SaveChanges();
         }
 
